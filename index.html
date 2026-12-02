@@ -246,10 +246,6 @@
   .syncline { margin: 6px 0 0; font-weight: 700; }
   .linkin { display: block; width: 100%; min-height: 48px; margin: 10px 0; padding: 0 14px; border-radius: 12px; border: 2px solid var(--line); background: var(--bg); }
   .btn.wide { width: 100%; }
-  .recbox { margin-top: 12px; padding: 12px; border-radius: 12px; background: var(--bg); }
-  .recbox p { margin: 0 0 8px; }
-  .recbox p.gap { margin-top: 16px; }
-  .recbox .wide { margin-top: 8px; }
   .startcard { margin: 12px 0 0; padding: 12px 14px; border-radius: 14px; background: var(--surface); }
   .startcard + .group { margin-top: 12px; }
   .startlabel { margin: 0; font-size: 14px; font-weight: 700; color: var(--muted); }
@@ -295,8 +291,6 @@
   .btn.ghost:disabled { opacity: 0.35; }
   .primary:disabled { cursor: default; }
   #bar { padding-top: 10px; }
-  .recrow { display: flex; align-items: flex-start; gap: 10px; min-height: 44px; padding: 6px 0; font-size: 15px; }
-  .recrow input { flex: none; width: 22px; height: 22px; margin-top: 2px; accent-color: var(--accent); }
   .etl { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
   .smark { font-size: 13px; font-weight: 700; color: var(--muted); }
   .smark.ok { color: var(--ok); }
@@ -379,24 +373,36 @@
   function snap(id, data) {
     return { id: id, exists: !!data, data: function () { return data ? JSON.parse(JSON.stringify(data)) : undefined; } };
   }
+  var dbCache = {};
   var db = {
     collection: function () {
       return {
         get: function () {
-          return call("db_all").then(function (r) { return { docs: ((r && r.docs) || []).map(function (d) { return snap(d.id, d.data); }) }; });
+          return call("db_all").then(function (r) {
+            var list = (r && r.docs) || [];
+            list.forEach(function (d) { dbCache[d.id] = JSON.stringify(d.data); });
+            return { docs: list.map(function (d) { return snap(d.id, d.data); }) };
+          });
         },
         doc: function (id) {
-          return { set: function (data) { return call("db_set", { id: id, data: data }).then(function () {}); } };
+          return {
+            set: function (data) {
+              return call("db_set", { id: id, data: data }).then(function () {
+                dbCache[id] = JSON.stringify(data);
+              });
+            }
+          };
         },
         onSnapshot: function (next, error) {
-          var last = {}, stopped = false, timer = null;
-          function schedule() { if (!stopped) timer = setTimeout(poll, 45000); }
+          var last = Object.assign({}, dbCache), stopped = false, timer = null;
+          function schedule() { if (!stopped) timer = setTimeout(poll, 90000); }
           function poll() {
             if (stopped || document.hidden) { schedule(); return; }
             call("db_all").then(function (r) {
               var changes = [];
               ((r && r.docs) || []).forEach(function (d) {
                 var str = JSON.stringify(d.data);
+                dbCache[d.id] = str;
                 if (last[d.id] !== str) {
                   changes.push({ type: last[d.id] === undefined ? "added" : "modified", doc: snap(d.id, d.data) });
                   last[d.id] = str;
@@ -549,6 +555,7 @@
       }
     } catch (e) { /* storage empty or blocked */ }
     ensureState();
+    dedupeLocalEntries(false);
     persist();
   }
   function ensureState() {
@@ -1111,7 +1118,7 @@
       primary = '<button class="primary incomplete" disabled>Tap an option</button>';
     }
     var h = "";
-    if (toast) h += '<div class="toast"><span>' + esc(toast.msg) + '</span><button data-act="undo">Undo</button></div>';
+    if (toast) h += '<div class="toast"><span>' + esc(toast.msg) + '</span>' + (toast.id ? '<button data-act="undo">Undo</button>' : '') + '</div>';
     h += '<div class="btnrow"><button class="btn ghost" data-act="back"' + (canGoBack() ? "" : " disabled") + ">Back</button>" + primary + "</div>";
     $("#barin").innerHTML = h;
     fitBar();
@@ -1254,6 +1261,15 @@
       }),
       u: Date.now()
     };
+    var dupSig = entrySig(entry);
+    if (state.entries.some(function (x) { return entrySig(x) === dupSig; })) {
+      sel = {}; parts = []; pendP = null; pendV = null; flag = false; timeLocked = false; editWhen = false; tick();
+      goStep("part");
+      showToast("Already logged at " + fmtTime(entry.time), null);
+      render();
+      window.scrollTo(0, 0);
+      return;
+    }
     state.entries.push(entry);
     afterAdd(entry);
     sel = {}; parts = []; pendP = null; pendV = null; flag = false; timeLocked = false; editWhen = false; tick();
@@ -1368,7 +1384,7 @@
       var have = {};
       state.entries.forEach(function (e) { have[e.id] = true; });
       var added = 0;
-      p.entries.forEach(function (e) { if (!have[e.id]) { state.entries.push(e); added++; } });
+      p.entries.forEach(function (e) { if (!have[e.id]) { e.sh = null; e.sp = ""; state.entries.push(e); added++; } });
       state.cfg = p.cfg;
       persist();
       sel = {}; restoreFill = "";
@@ -1436,13 +1452,9 @@
     else if (act === "connect") connectSheet();
     else if (act === "savebridge") saveBridge();
     else if (act === "forgetbridge") { window.claude.__forget(); location.reload(); }
-    else if (act === "syncnow") runSync();
     else if (act === "checksheet") checkSheet();
     else if (act === "cleansheet") cleanSheetNow();
-    else if (act === "sendmissing") sendMissing();
-    else if (act === "importrows") importRows();
-    else if (act === "dismissrec") { sy.rec = null; render(); }
-    else if (act === "disconnect") { state.sync.on = false; sy.rec = null; sy.err = ""; rawSave(); render(); }
+    else if (act === "disconnect") { state.sync.on = false; sy.err = ""; rawSave(); render(); }
     else if (act === "untrack") untrack(t.dataset.id);
     else if (act === "askdel") { confirmDel = t.dataset.id; focusAfter = "keepBtn"; render(); }
     else if (act === "canceldel") { confirmDel = null; render(); }
@@ -1503,12 +1515,6 @@
     } else if (t.dataset && t.dataset.act === "multi") {
       var m = findCat(t.dataset.cat);
       if (m) { m.multi = t.checked; delete sel[m.id]; persist(); render(); }
-    } else if (t.dataset && t.dataset.imp) {
-      sy.impOff[t.dataset.imp] = !t.checked;
-      render();
-    } else if (t.dataset && t.dataset.rec) {
-      sy.off[t.dataset.rec] = !t.checked;
-      render();
     }
   });
 
@@ -1520,13 +1526,19 @@
     else if (t.id === "newcat") { ev.preventDefault(); addCat(); }
   });
 
-  document.addEventListener("visibilitychange", function () { if (!document.hidden) tick(); });
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) {
+      tick();
+      if (state.sync.on && pendingCount()) runSync();
+    }
+  });
   window.addEventListener("resize", fitBar);
 
   /* ---------- Google Sheet sync and cloud backup ---------- */
   var SERVER = "Google Sheets";
   var TAB = "Exam Log";
-  var sy = { busy: false, err: "", linkDraft: "", bUrl: "", bTok: "", rec: null, off: {}, impOff: {}, mcp: undefined };
+  var sy = { busy: false, err: "", linkDraft: "", bUrl: "", bTok: "", mcp: undefined };
+  var retryTimer = null;
   function bridgeMode() { return !!(window.claude && window.claude.__bridge); }
   var cloud = { ready: false, col: null, err: "", cfgHash: "", unsub: null };
   var cq = [], cbusy = false, cfgBusy = false, cfgTimer = null;
@@ -1612,7 +1624,7 @@
       delete state.tomb[id];
       changed = true;
     });
-    if (changed) { rawSave(); render(); }
+    if (changed) { dedupeLocalEntries(true); rawSave(); render(); }
   }
 
   async function cloudInit() {
@@ -1654,7 +1666,7 @@
     if (e && e.sheetMsg) return e.sheetMsg;
     if (c === "bad_token") return "The secret code doesn’t match the one in your script.";
     if (c === "server_not_connected" && bridgeMode()) return "Set up the bridge first, in History under Google Sheet sync.";
-    if (c === "not_in_manifest" || c === "approval_required" || c === "consent_required") return "Google Sheets access wasn’t approved. Tap Sync now and choose Allow.";
+    if (c === "not_in_manifest" || c === "approval_required" || c === "consent_required") return "Google Sheets access wasn’t approved. Tap Check sheet and choose Allow.";
     if (c === "server_not_connected" || c === "selection_required") return "Google Sheets isn’t connected to your Claude account. Add it in Claude Settings under Connectors.";
     if (c === "needs_reauth") return "Google Sheets needs you to reconnect it in Claude Settings under Connectors.";
     if (c === "not_granted" || c === "capability_disabled" || c === "capability_removed") return "This view can’t reach Google Sheets. Open the page while signed in to Claude, in the Claude app or a browser.";
@@ -1692,8 +1704,19 @@
 
   /* comparing rows: tolerant of how the sheet displays dates and times */
   function nDate(s) {
-    var m = String(s || "").trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-    return m ? m[3] + "-" + pad(m[1]) + "-" + pad(m[2]) : String(s || "").trim();
+    var t = String(s || "").trim();
+    var m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (m) return m[3] + "-" + pad(m[1]) + "-" + pad(m[2]);
+    m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (m) return m[1] + "-" + pad(m[2]) + "-" + pad(m[3]);
+    if (/^\d{5}$/.test(t)) {
+      var serial = Number(t);
+      if (serial >= 35000 && serial <= 65000) {
+        var d = new Date(Date.UTC(1899, 11, 30) + serial * 86400000);
+        return d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1) + "-" + pad(d.getUTCDate());
+      }
+    }
+    return t;
   }
   function parseColonTime(t) {
     var m = t.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?\b/i);
@@ -1710,6 +1733,10 @@
     if (!t) return -1;
     var ct = parseColonTime(t);
     if (ct) return ct.h * 60 + ct.m;
+    if (/^0?\.\d+$/.test(t)) {
+      var frac = Number(t);
+      if (frac >= 0 && frac < 1) return Math.min(1439, Math.round(frac * 1440));
+    }
     if (/^\d+$/.test(t)) {
       var hh = t.length <= 2 ? Number(t) : Number(t.slice(0, t.length - 2));
       var mm = t.length <= 2 ? 0 : Number(t.slice(-2));
@@ -1906,6 +1933,7 @@
       var r = rows[j];
       if (!r || !r.some(function (c) { return String(c || "").trim() !== ""; })) return true;
       var p = pad7(r);
+      if (/^0?\.\d+$/.test(p[1].trim()) || /^\d{5}$/.test(p[0].trim())) return true;
       if (seen.some(function (u) { return sameRow(u, p); })) return true;
       var key = rowSortKey(p);
       if (prevKey && key < prevKey) return true;
@@ -1926,8 +1954,9 @@
       var res = await cleanAndSortSheet();
       var bits = [];
       if (res.dups) bits.push("removed " + res.dups + " duplicate" + (res.dups === 1 ? "" : "s"));
+      if (res.repaired) bits.push("fixed " + res.repaired + " time/date format" + (res.repaired === 1 ? "" : "s"));
       if (res.sorted) bits.push("sorted by date & time");
-      notice = bits.length ? "Sheet updated: " + bits.join(" and ") + "." : "Sheet is already clean and in time order.";
+      notice = bits.length ? "Sheet updated: " + bits.join(", ") + "." : "Sheet is already clean and in time order.";
       clearTimeout(noticeTimer);
       noticeTimer = setTimeout(function () { notice = ""; if (view === "history") render(); }, 5000);
     } catch (err) { sy.err = sheetErrText(err); }
@@ -1952,15 +1981,22 @@
   async function doUpdate(e) {
     var rows = await readRows();
     var row = sheetRow(e);
-    var at = e.sh ? findRow(rows, e.sh) : 0;
+    var prev = e.sh ? e.sh.slice() : null;
+    var at = prev ? findRow(rows, prev) : 0;
     if (!at) {
-      if (findRow(rows, row)) { adopt(e, row); return; }
+      if (findRow(rows, row)) { adopt(e, row); return false; }
       e.sp = "conflict";
-      return;
+      return false;
     }
     await writeRow(at, row);
-    if (!(await verifyRow(at, row))) { e.sp = "review"; return; }
+    if (!(await verifyRow(at, row))) { e.sp = "review"; return false; }
     adopt(e, row);
+    var timeChanged = !prev || nDate(prev[0]) !== nDate(row[0]) || nMin(prev[1]) !== nMin(row[1]);
+    var dupCreated = false;
+    for (var di = 1; di < rows.length; di++) {
+      if (di !== at - 1 && rows[di] && sameRow(rows[di], row)) { dupCreated = true; break; }
+    }
+    return timeChanged || dupCreated;
   }
   async function doDelete(item) {
     var rows = await readRows();
@@ -1979,9 +2015,15 @@
     return state.entries.filter(function (e) { return e.sp === "conflict" || e.sp === "review"; }).length;
   }
 
-  async function runSync() {
-    if (!state.sync.on || sy.busy || !pendingCount()) return;
-    sy.busy = true; sy.err = ""; render();
+  function scheduleRetry() {
+    clearTimeout(retryTimer);
+    if (!state.sync.on || !pendingCount()) return;
+    retryTimer = setTimeout(function () {
+      if (!document.hidden && state.sync.on && pendingCount() && !sy.busy) runSync();
+    }, 30000);
+  }
+
+  async function flushPending() {
     var current = null;
     var needClean = false;
     try {
@@ -1992,8 +2034,7 @@
       var ups = state.entries.filter(function (e) { return e.sp === "update"; });
       for (var i = 0; i < ups.length; i++) {
         current = ups[i];
-        await doUpdate(current);
-        needClean = true;
+        if (await doUpdate(current)) needClean = true;
         rawSave(); cloudPush(current.id);
       }
       var adds = state.entries.filter(function (e) { return e.sp === "add" || e.sp === "check"; }).sort(byTimeAsc);
@@ -2004,15 +2045,28 @@
       }
       if (needClean) {
         await cleanAndSortSheet();
+        if (dedupeLocalEntries(true)) rawSave();
       }
     } catch (err) {
       if (current && isAmbiguous(err) && (current.sp === "add" || current.sp === "check")) current.sp = "check";
       rawSave();
+      throw err;
+    }
+  }
+
+  async function runSync() {
+    if (!state.sync.on || sy.busy || !pendingCount()) return;
+    clearTimeout(retryTimer);
+    sy.busy = true; sy.err = ""; render();
+    try {
+      await flushPending();
+    } catch (err) {
       sy.err = sheetErrText(err);
     }
     sy.busy = false; render();
-    if (!sy.err && state.sync.on && pendingCount()) {
-      setTimeout(runSync, 50);
+    if (state.sync.on && pendingCount()) {
+      if (!sy.err) setTimeout(runSync, 50);
+      else scheduleRetry();
     }
   }
 
@@ -2029,8 +2083,8 @@
     try {
       var ping = await window.claude.__ping();
       sy.linkDraft = "https://docs.google.com/spreadsheets/d/" + ping.id + "/edit";
+      await cloudInit();
       sy.busy = false;
-      cloudInit();
       await connectSheet();
       return;
     } catch (err) {
@@ -2076,7 +2130,7 @@
       state.sync = { on: true, id: id, tabId: tab.sheetId, title: (meta.properties && meta.properties.title) || "Google Sheet" };
       rawSave();
       sy.linkDraft = "";
-      await reconcile();
+      await syncWithSheet();
     } catch (err) { sy.err = sheetErrText(err); }
     sy.busy = false; render();
   }
@@ -2086,23 +2140,55 @@
 
   /* Sheet times like 130 or 1045 carry no AM/PM, so afternoon hours 1 to 6 are read as 13:00 to 18:00. */
   function guessTime(str) {
-    var t = String(str || "").trim();
-    var ct = parseColonTime(t);
-    if (ct) return pad(ct.h) + ":" + pad(ct.m);
-    if (/^\d+$/.test(t)) {
-      var hh, mm;
-      if (t.length <= 2) { hh = Number(t); mm = 0; } else { hh = Number(t.slice(0, -2)); mm = Number(t.slice(-2)); }
-      if (hh >= 1 && hh <= 6) hh += 12;
-      if (hh > 23 || mm > 59) return "00:00";
-      return pad(hh) + ":" + pad(mm);
-    }
+    var mins = nMin(str);
+    if (mins >= 0) return pad(Math.floor(mins / 60)) + ":" + pad(mins % 60);
     return "00:00";
+  }
+
+  function entrySig(e) {
+    var r = sheetRow(e);
+    return [nDate(r[0]), nMin(r[1]), nStr(r[2]), nText(r[3]), nStr(r[4]), nStr(r[5]), nStr(r[6])].join("|");
+  }
+
+  /* Remove exact duplicate cards in local History (keeps the linked/newest copy, never touches the sheet). */
+  function dedupeLocalEntries(syncCloud) {
+    if (!Array.isArray(state.entries) || state.entries.length < 2) return 0;
+    var byKey = {};
+    var keep = [];
+    var removed = [];
+    state.entries.forEach(function (e) {
+      var k = entrySig(e);
+      if (!byKey[k]) {
+        byKey[k] = e;
+        keep.push(e);
+      } else {
+        var cur = byKey[k];
+        var curScore = (cur.sh ? 2 : 0) + (cur.sp ? 0 : 1);
+        var newScore = (e.sh ? 2 : 0) + (e.sp ? 0 : 1);
+        if (newScore > curScore || (newScore === curScore && eU(e) > eU(cur))) {
+          var idx = keep.indexOf(cur);
+          if (idx >= 0) keep[idx] = e;
+          byKey[k] = e;
+          removed.push(cur);
+        } else {
+          removed.push(e);
+        }
+      }
+    });
+    if (!removed.length) return 0;
+    state.entries = keep;
+    var now = Date.now();
+    removed.forEach(function (dup) {
+      state.tomb[dup.id] = now;
+      if (syncCloud) cloudPush(dup.id);
+    });
+    return removed.length;
   }
 
   function entryFromRow(row) {
     var r = pad7(row);
     var parts = r[3].split(",").map(function (t) { return t.trim(); }).filter(Boolean).map(function (t) {
-      var m = t.match(/^(.*?)\s*(\d+)\s*v$/i);
+      var m = t.match(/^(.*?)\s*(\d+\+?)\s*v$/i);
       return m && m[1] ? { p: m[1].trim(), n: m[2] } : { p: t, n: "" };
     });
     var vals = [];
@@ -2117,8 +2203,10 @@
 
   async function reconcile() {
     var rows = await readRows();
+    dedupeLocalEntries(true);
     var used = {};
-    var rec = { read: Math.max(0, rows.length - 1), matched: 0, byTime: 0, missing: [], imports: [], newTechs: [] };
+    var wasSynced = {};
+    var rec = { read: Math.max(0, rows.length - 1), matched: 0, byTime: 0, missing: [], removed: [], imports: [], newTechs: [] };
     var i;
     var techCat = findCat("tech");
     if (techCat) {
@@ -2136,77 +2224,133 @@
       if (!e.sh) return;
       var found = false;
       for (var k = 1; k < rows.length; k++) {
-        if (!used[k] && rows[k] && sameRow(rows[k], e.sh)) { used[k] = true; found = true; rec.matched++; break; }
+        if (!used[k] && rows[k] && sameRow(rows[k], e.sh)) {
+          used[k] = true; found = true; rec.matched++;
+          if (e.sp === "review" || e.sp === "conflict") { e.sp = ""; e.u = Date.now(); cloudPush(e.id); }
+          break;
+        }
       }
-      if (!found) { e.sh = null; e.u = Date.now(); cloudPush(e.id); }
+      if (!found) {
+        if (!e.sp) wasSynced[e.id] = true;
+        e.sh = null;
+      }
     });
-    var todo = state.entries.filter(function (e) { return !e.sh && !e.sp; }).sort(byTimeAsc);
+    var todo = state.entries.filter(function (e) { return !e.sh && (!e.sp || e.sp === "review" || e.sp === "conflict"); }).sort(byTimeAsc);
     todo.forEach(function (e) {
       var row = sheetRow(e);
       var hit = -1, how = "matched", i;
+      var rm = nMin(row[1]);
+      var rd = nDate(row[0]);
+      var rt = nText(row[3]);
       for (i = 1; i < rows.length; i++) {
-        if (used[i] || !rows[i]) continue;
-        if (nDate(rows[i][0]) === nDate(row[0]) && nMin(rows[i][1]) >= 0 && nMin(rows[i][1]) % 720 === nMin(row[1]) % 720 && nText(rows[i][3]) === nText(row[3])) { hit = i; break; }
+        if (!used[i] && rows[i] && sameRow(rows[i], row)) { hit = i; break; }
       }
       if (hit < 0) {
         for (i = 1; i < rows.length; i++) {
           if (used[i] || !rows[i]) continue;
-          if (nDate(rows[i][0]) === nDate(row[0]) && nMin(rows[i][1]) >= 0 && nMin(rows[i][1]) % 720 === nMin(row[1]) % 720) { hit = i; how = "byTime"; break; }
+          if (nDate(rows[i][0]) === rd && nMin(rows[i][1]) === rm && rm >= 0 && nText(rows[i][3]) === rt) { hit = i; break; }
+        }
+      }
+      if (hit < 0) {
+        for (i = 1; i < rows.length; i++) {
+          if (used[i] || !rows[i]) continue;
+          if (nDate(rows[i][0]) === rd && nMin(rows[i][1]) === rm && rm >= 0) { hit = i; how = "byTime"; break; }
+        }
+      }
+      if (hit < 0 && rm >= 0) {
+        for (i = 1; i < rows.length; i++) {
+          if (used[i] || !rows[i]) continue;
+          if (nDate(rows[i][0]) === rd && nMin(rows[i][1]) >= 0 && nMin(rows[i][1]) % 720 === rm % 720 && nText(rows[i][3]) === rt) { hit = i; break; }
+        }
+      }
+      if (hit < 0 && rm >= 0) {
+        for (i = 1; i < rows.length; i++) {
+          if (used[i] || !rows[i]) continue;
+          if (nDate(rows[i][0]) === rd && nMin(rows[i][1]) >= 0 && nMin(rows[i][1]) % 720 === rm % 720) { hit = i; how = "byTime"; break; }
         }
       }
       if (hit >= 0) {
         used[hit] = true;
-        e.sh = pad7(rows[hit]); e.u = Date.now();
+        e.sh = pad7(rows[hit]); e.sp = ""; e.u = Date.now();
         rec[how]++;
         cloudPush(e.id);
-      } else { rec.missing.push(e.id); }
+      } else if (wasSynced[e.id]) {
+        rec.removed.push(e.id);
+      } else if (!e.sp) {
+        rec.missing.push(e.id);
+      }
     });
     for (i = 1; i < rows.length; i++) {
       if (used[i] || !rows[i]) continue;
       if (!/^\d{4}-\d{2}-\d{2}$/.test(nDate(rows[i][0])) || !String(rows[i][3] || "").trim()) continue;
       rec.imports.push(entryFromRow(rows[i]));
     }
-    sy.rec = rec; sy.off = {}; sy.impOff = {};
     rawSave();
     return rec;
   }
 
-  function importRows() {
-    var rec = sy.rec;
-    if (!rec || !rec.imports) return;
-    var n = 0;
-    rec.imports.forEach(function (e) {
-      if (sy.impOff[e.id]) return;
-      state.entries.push(e); n++;
-      cloudPush(e.id);
-    });
-    rec.imports = [];
-    rawSave();
-    notice = "Imported " + n + " exam" + (n === 1 ? "" : "s") + " from the sheet.";
+  function showNotice(msg) {
+    notice = msg;
     clearTimeout(noticeTimer);
     noticeTimer = setTimeout(function () { notice = ""; if (view === "history") render(); }, 5000);
-    render();
+  }
+
+  async function syncWithSheet() {
+    if (pendingCount()) await flushPending();
+    var cleaned = await cleanAndSortSheet();
+    var rec = await reconcile();
+    var removed = 0;
+    if (rec.removed.length) {
+      var rmSet = {};
+      var now = Date.now();
+      rec.removed.forEach(function (id) { rmSet[id] = true; state.tomb[id] = now; cloudPush(id); });
+      var beforeLen = state.entries.length;
+      state.entries = state.entries.filter(function (e) { return !rmSet[e.id]; });
+      removed = beforeLen - state.entries.length;
+      rawSave();
+    }
+    var imported = 0;
+    if (rec.imports.length) {
+      rec.imports.forEach(function (e) {
+        state.entries.push(e);
+        imported++;
+        cloudPush(e.id);
+      });
+      dedupeLocalEntries(true);
+      rawSave();
+    }
+    var toSend = [];
+    if (rec.missing.length) {
+      rec.missing.forEach(function (id) {
+        var e = state.entries.find(function (x) { return x.id === id; });
+        if (e && !e.sh && !e.sp) {
+          e.sp = "add"; e.u = Date.now();
+          toSend.push(e);
+          cloudPush(e.id);
+        }
+      });
+      rawSave();
+    }
+    if (toSend.length) await flushPending();
+    var sent = toSend.filter(function (e) { return !!e.sh; }).length;
+    var bits = [];
+    if (cleaned && cleaned.dups) bits.push("removed " + cleaned.dups + " sheet duplicate" + (cleaned.dups === 1 ? "" : "s"));
+    if (cleaned && cleaned.repaired) bits.push("fixed " + cleaned.repaired + " format" + (cleaned.repaired === 1 ? "" : "s"));
+    if (cleaned && cleaned.sorted) bits.push("sorted sheet");
+    if (sent) bits.push("sent " + sent + " exam" + (sent === 1 ? "" : "s"));
+    if (imported) bits.push("imported " + imported + " exam" + (imported === 1 ? "" : "s"));
+    if (removed) bits.push("removed " + removed + " deleted in sheet");
+    if (rec.newTechs.length) bits.push("added " + rec.newTechs.length + " tech" + (rec.newTechs.length === 1 ? "" : "s"));
+    showNotice(bits.length ? "Sheet synced: " + bits.join(", ") + "." : "Sheet is synced. Everything matches.");
   }
 
   async function checkSheet() {
     if (!state.sync.on || sy.busy) return;
+    clearTimeout(retryTimer);
     sy.busy = true; sy.err = ""; render();
-    try { await reconcile(); } catch (err) { sy.err = sheetErrText(err); }
+    try { await syncWithSheet(); } catch (err) { sy.err = sheetErrText(err); }
     sy.busy = false; render();
-  }
-
-  function sendMissing() {
-    var rec = sy.rec;
-    if (!rec) return;
-    rec.missing.forEach(function (id) {
-      if (sy.off[id]) return;
-      var e = state.entries.find(function (x) { return x.id === id; });
-      if (e && !e.sh && !e.sp) { e.sp = "add"; e.u = Date.now(); cloudPush(e.id); }
-    });
-    sy.rec = null;
-    rawSave();
-    render();
-    runSync();
+    if (state.sync.on && pendingCount()) scheduleRetry();
   }
 
   function untrack(id) {
@@ -2230,8 +2374,14 @@
   }
   function afterDelete(e) {
     state.tomb[e.id] = Date.now();
-    if (e.sh) state.dq.push({ id: e.id, snap: e.sh.slice() });
-    else if (state.sync.on && (e.sp === "add" || e.sp === "check" || sy.busy)) state.dq.push({ id: e.id, snap: sheetRow(e) });
+    var snap = e.sh ? e.sh.slice()
+      : (state.sync.on && (e.sp === "add" || e.sp === "check" || sy.busy)) ? sheetRow(e) : null;
+    if (snap) {
+      var sharedLocally = state.entries.some(function (other) {
+        return other.id !== e.id && (sameRow(sheetRow(other), snap) || (other.sh && sameRow(other.sh, snap)));
+      });
+      if (!sharedLocally) state.dq.push({ id: e.id, snap: snap });
+    }
     persist(); cloudPush(e.id); runSync();
   }
   function afterRestore(e) {
@@ -2275,38 +2425,6 @@
     }
     return "";
   }
-  function renderRec() {
-    var r = sy.rec;
-    var find = function (id) { return state.entries.find(function (x) { return x.id === id; }); };
-    var miss = r.missing.map(find).filter(Boolean);
-    var imps = r.imports || [];
-    var h = '<div class="recbox"><p><strong>Checked the sheet.</strong> ' + r.read + " rows read. " + (r.matched + r.byTime) +
-      " of your exams are already linked" + (r.byTime ? " (" + r.byTime + " matched by date and time only)" : "") + ".</p>" +
-      (r.newTechs && r.newTechs.length ? "<p>Added " + r.newTechs.length + " tech name" + (r.newTechs.length === 1 ? "" : "s") + " from your sheet to your Tech list: " + esc(r.newTechs.join(", ")) + ".</p>" : "");
-    if (!miss.length && !imps.length) {
-      return h + '<p>Nothing is missing on either side.</p><button class="btn" data-act="dismissrec">Done</button></div>';
-    }
-    if (miss.length) {
-      var chosen = miss.filter(function (e) { return !sy.off[e.id]; }).length;
-      h += "<p><strong>" + miss.length + " in the app aren’t in the sheet yet.</strong> Untick any you don’t want sent.</p>";
-      miss.forEach(function (e) {
-        h += '<label class="recrow"><input type="checkbox" data-rec="' + e.id + '"' + (sy.off[e.id] ? "" : " checked") + "><span>" +
-          esc(dateFull(e.date) + "  " + hhmm(e.time) + "  " + partsOf(e).map(partLabel).join(", ")) + "</span></label>";
-      });
-      h += '<button class="btn solid wide" data-act="sendmissing"' + (chosen ? "" : " disabled") + ">Send " + chosen + " to the sheet</button>";
-    }
-    if (imps.length) {
-      var chosenI = imps.filter(function (e) { return !sy.impOff[e.id]; }).length;
-      h += '<p class="gap"><strong>' + imps.length + " in the sheet aren’t in the app yet.</strong> Untick any you don’t want. Times like 130 are read as 13:30, so use Edit if one is wrong.</p>";
-      imps.forEach(function (e) {
-        h += '<label class="recrow"><input type="checkbox" data-imp="' + e.id + '"' + (sy.impOff[e.id] ? "" : " checked") + "><span>" +
-          esc(dateFull(e.date) + "  " + e.sh[1] + "  " + e.sh[3]) + "</span></label>";
-      });
-      h += '<button class="btn solid wide" data-act="importrows"' + (chosenI ? "" : " disabled") + ">Bring " + chosenI + " into the app</button>";
-    }
-    return h + '<p class="gap"><button class="link" data-act="dismissrec">Close</button></p></div>';
-  }
-
   function renderSyncCard() {
     var s = state.sync;
     var h = '<section class="sheetbox syncbox"><h2>Google Sheet sync</h2>';
@@ -2321,16 +2439,14 @@
         '<button class="btn solid wide" data-act="connect"' + (sy.busy ? " disabled" : "") + ">" + (sy.busy ? "Connecting…" : "Connect sheet") + "</button>";
     } else {
       var n = pendingCount(), a = attentionCount();
-      var syncLbl = sy.busy ? "Syncing…" : (n ? "Sync now (" + n + ")" : "Up to date");
       h += '<p class="hint"><strong>' + esc(s.title) + "</strong></p>" +
-        '<p class="syncline">' + (sy.busy ? "Syncing…" : (n ? n + " waiting to send." : (a ? "Needs attention below." : "Everything is in the sheet."))) + "</p>" +
-        '<div class="sheetbtns"><button class="btn solid" data-act="syncnow"' + (sy.busy || !n ? " disabled" : "") + ">" + syncLbl + "</button>" +
-        '<button class="btn" data-act="checksheet"' + (sy.busy ? " disabled" : "") + ">Check sheet</button></div>" +
-        '<p class="note"><button class="link" data-act="cleansheet"' + (sy.busy ? " disabled" : "") + '>Sort &amp; remove duplicates</button> &nbsp; <button class="link" data-act="disconnect">Disconnect this sheet</button>' +
+        '<p class="syncline">' + (sy.busy ? "Syncing…" : (n ? n + " waiting to sync (retrying automatically)." : (a ? "Needs attention below." : "Synced automatically with your sheet."))) + "</p>" +
+        '<div class="sheetbtns"><button class="btn" data-act="checksheet"' + (sy.busy ? " disabled" : "") + ">Check sheet</button>" +
+        '<button class="btn" data-act="cleansheet"' + (sy.busy ? " disabled" : "") + ">Sort &amp; dedupe</button></div>" +
+        '<p class="note"><button class="link" data-act="disconnect">Disconnect this sheet</button>' +
         (bridgeMode() ? ' &nbsp; <button class="link" data-act="forgetbridge">Change bridge settings</button>' : "") + "</p>";
     }
     if (sy.err) h += '<p class="note warnt" role="alert">' + esc(sy.err) + "</p>";
-    if (sy.rec) h += renderRec();
     h += '<p class="note">Cloud backup: ' + (cloud.ready ? (bridgeMode() ? "on. Your log is saved in your own Google account." : "on. Your log is saved to your Claude account.") : (cloud.err ? "couldn’t connect." : "off on this device.")) + "</p>";
     return h + "</section>";
   }
